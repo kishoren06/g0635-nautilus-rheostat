@@ -9,6 +9,8 @@ const ctx = canvas.getContext('2d');
 const el = {
   unit: document.getElementById('unit'),
   depth: document.getElementById('depth'),
+  score: document.getElementById('score'),
+  best: document.getElementById('best'),
   ballast: document.getElementById('ballast'),
   coil: document.getElementById('coil'),
   ballastVal: document.getElementById('ballast-val'),
@@ -26,9 +28,11 @@ const el = {
 };
 
 const UNITS = [
-  { width: 18, holdNeed: 2.2 },
-  { width: 15, holdNeed: 2.6 },
+  { width: 18, holdNeed: 2.0 },
+  { width: 15, holdNeed: 2.5 },
   { width: 12, holdNeed: 3.0 },
+  { width: 10, holdNeed: 3.4 },
+  { width: 8, holdNeed: 3.8 },
 ];
 
 let W = 960;
@@ -37,9 +41,14 @@ let H = 430;
 const state = {
   mode: 'ready', // ready | playing | paused | won | lost
   unit: 0,
-  sealed: [false, false, false],
+  sealed: UNITS.map(() => false),
   pressure: 0,
   seal: 0,
+  score: 0,
+  streak: 0,
+  unitTime: 0,
+  surgeClock: 13,
+  surgeFlash: 0,
   ballast: 50,
   coil: 50,
   target: { ballast: [38, 58], coil: [38, 58] },
@@ -52,6 +61,65 @@ const state = {
   flash: 0,
   shake: 0,
 };
+
+/* ------------------------------------------------ persisted progression */
+
+const STORE_KEY = 'gamehub:g0635:v2';
+const prefs = (() => {
+  try {
+    return Object.assign({ best: 0, muted: false, plays: 0 }, JSON.parse(localStorage.getItem(STORE_KEY)) || {});
+  } catch (e) {
+    return { best: 0, muted: false, plays: 0 };
+  }
+})();
+
+function savePrefs() {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(prefs)); } catch (e) { /* storage blocked */ }
+}
+
+function commitScore(score) {
+  prefs.plays += 1;
+  const record = score > prefs.best;
+  if (record) prefs.best = score;
+  savePrefs();
+  return record;
+}
+
+function ratingHtml(score) {
+  const stars = score >= 2000 ? 3 : score >= 1300 ? 2 : 1;
+  const label = stars === 3 ? 'Master diver' : stars === 2 ? 'Clean descent' : 'Made the bottom';
+  return '<span class="rating">' + '★'.repeat(stars) + '☆'.repeat(3 - stars) + ' · ' + label + '</span><br />';
+}
+
+let audio = null;
+function tone(freq, dur, type, gain) {
+  if (prefs.muted) return;
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === 'suspended') audio.resume();
+    const t = audio.currentTime;
+    const osc = audio.createOscillator();
+    const amp = audio.createGain();
+    osc.type = type || 'triangle';
+    osc.frequency.setValueAtTime(freq, t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(50, freq * 0.7), t + dur);
+    amp.gain.setValueAtTime(0.0001, t);
+    amp.gain.exponentialRampToValueAtTime(gain || 0.06, t + 0.012);
+    amp.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    osc.connect(amp).connect(audio.destination);
+    osc.start(t);
+    osc.stop(t + dur + 0.03);
+  } catch (e) { /* audio unavailable */ }
+}
+
+const sfx = {
+  seal: () => { tone(660, 0.16, 'sine', 0.06); setTimeout(() => tone(990, 0.18, 'sine', 0.05), 110); },
+  surge: () => tone(120, 0.32, 'sawtooth', 0.055),
+  win: () => [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => tone(f, 0.22, 'sine', 0.06), i * 110)),
+  lose: () => [330, 262, 196].forEach((f, i) => setTimeout(() => tone(f, 0.3, 'sawtooth', 0.06), i * 140)),
+};
+
+let paused = false;
 
 /* ---------------------------------------------------------------- setup */
 
@@ -127,6 +195,8 @@ function syncSliders() {
 
   el.unit.textContent = Math.min(state.unit + 1, UNITS.length) + ' / ' + UNITS.length;
   el.depth.textContent = (40 + state.sealed.filter(Boolean).length * 180) + ' m';
+  if (el.score) el.score.textContent = String(state.score);
+  if (el.best) el.best.textContent = String(prefs.best);
 }
 
 function paintSlider(input, band) {
@@ -152,9 +222,14 @@ function hideOverlay() {
 function resetGame() {
   state.mode = 'playing';
   state.unit = 0;
-  state.sealed = [false, false, false];
+  state.sealed = UNITS.map(() => false);
   state.pressure = 0;
   state.seal = 0;
+  state.score = 0;
+  state.streak = 0;
+  state.unitTime = 0;
+  state.surgeClock = 13;
+  state.surgeFlash = 0;
   state.drift = { ballast: 0, coil: 0 };
   state.driftClock = 1.2;
   state.inputCooldown = 0;
@@ -166,20 +241,36 @@ function resetGame() {
 }
 
 function sealUnit() {
+  const unit = UNITS[state.unit];
+  const speed = Math.max(0, 1 - state.unitTime / (unit.holdNeed * 3.4));
+  const gain = Math.round(160 + speed * 150 + (100 - state.pressure) * 2.4);
+  state.score += gain;
+  state.streak = state.pressure < 62 ? state.streak + 1 : 0;
+  if (state.streak >= 2) state.score += 60 * state.streak;
+
   state.sealed[state.unit] = true;
-  state.pressure = Math.max(0, state.pressure - 30);
+  state.pressure = Math.max(0, state.pressure - 28);
   state.seal = 0;
+  state.unitTime = 0;
   state.flash = 0.6;
   state.pulses.push({ y: 0, life: 1 });
+  sfx.seal();
   state.unit += 1;
 
   if (state.unit >= UNITS.length) {
+    const pressureBonus = Math.round((100 - state.pressure) * 3);
+    state.score += pressureBonus;
+    const record = commitScore(state.score);
     state.mode = 'won';
     syncSliders();
+    sfx.win();
     showOverlay(
       'Rig network sealed',
-      'All three trench units are pressurised and locked to the nautilus line.<br />Hull pressure left: <b>' +
-        Math.round(state.pressure) + '%</b>.',
+      ratingHtml(state.score) +
+        'All <b>' + UNITS.length + '</b> trench units are pressurised and locked to the nautilus line.<br />' +
+        'Pressure bonus <b>+' + pressureBonus + '</b> · score <b>' + state.score +
+        '</b> · hull pressure left <b>' + Math.round(state.pressure) + '%</b>.<br />' +
+        (record ? 'New personal best!' : 'Personal best <b>' + prefs.best + '</b>.'),
       'Dive again'
     );
     return;
@@ -207,6 +298,8 @@ function update(dt) {
   if (state.mode !== 'playing') return;
 
   state.inputCooldown = Math.max(0, state.inputCooldown - dt);
+  state.unitTime += dt;
+  state.surgeFlash = Math.max(0, state.surgeFlash - dt);
 
   // Currents drift the dials
   state.driftClock -= dt;
@@ -215,6 +308,19 @@ function update(dt) {
     const scale = 1 + state.unit * 0.5;
     state.drift.ballast = (Math.random() - 0.5) * 9 * scale;
     state.drift.coil = (Math.random() - 0.5) * 9 * scale;
+  }
+
+  // Current surge: a hard kick to both dials, warning shown on the canvas
+  state.surgeClock -= dt;
+  if (state.surgeClock <= 0) {
+    state.surgeClock = 11 + Math.random() * 5 - Math.min(3, state.unit);
+    const kick = (Math.random() < 0.5 ? -1 : 1) * (6 + Math.random() * 7);
+    state.ballast = clamp(state.ballast + kick, 0, 100);
+    state.coil = clamp(state.coil - kick, 0, 100);
+    state.shake = 10;
+    state.flash = 0.35;
+    state.surgeFlash = 1.6;
+    sfx.surge();
   }
 
   if (state.inputCooldown <= 0) {
@@ -244,10 +350,14 @@ function update(dt) {
     state.mode = 'lost';
     state.flash = 1;
     state.shake = 20;
+    const record = commitScore(state.score);
+    sfx.lose();
     showOverlay(
       'Hull breach',
       'The pressure shell failed at unit <b>' + (state.unit + 1) + '</b>.<br />Sealed <b>' +
-        state.sealed.filter(Boolean).length + ' of 3</b> units.',
+        state.sealed.filter(Boolean).length + ' of ' + UNITS.length + '</b> units · score <b>' +
+        state.score + '</b>.<br />' +
+        (record ? 'New personal best!' : 'Personal best <b>' + prefs.best + '</b>.'),
       'Retry dive'
     );
   }
@@ -325,6 +435,7 @@ function draw() {
   const railX = W * 0.48;
   const topY = 44;
   const bottomY = H - 54;
+  const stepY = (bottomY - topY - 40) / Math.max(1, UNITS.length - 1);
   ctx.strokeStyle = 'rgba(95, 214, 196, 0.22)';
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -333,8 +444,8 @@ function draw() {
   ctx.stroke();
 
   // Three units along the rail
-  for (let i = 0; i < 3; i++) {
-    const y = topY + 18 + i * ((bottomY - topY - 40) / 2);
+  for (let i = 0; i < UNITS.length; i++) {
+    const y = topY + 18 + i * stepY;
     const active = i === state.unit && state.mode === 'playing';
     const sealed = state.sealed[i];
     const pulse = 0.5 + 0.5 * Math.sin(state.time * 3 + i);
@@ -367,7 +478,7 @@ function draw() {
 
   // Submersible
   const sealedCount = state.sealed.filter(Boolean).length;
-  const subY = topY + 18 + Math.min(2, sealedCount) * ((bottomY - topY - 40) / 2);
+  const subY = topY + 18 + Math.min(UNITS.length - 1, sealedCount) * stepY;
   ctx.save();
   ctx.translate(railX, subY);
   ctx.fillStyle = 'rgba(216, 176, 98, 0.16)';
@@ -436,6 +547,13 @@ function draw() {
 
   ctx.restore();
 
+  if (state.surgeFlash > 0) {
+    ctx.fillStyle = 'rgba(255, 138, 90, ' + Math.min(1, state.surgeFlash) * 0.9 + ')';
+    ctx.font = '700 16px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('CURRENT SURGE', W / 2, 28);
+  }
+
   if (state.flash > 0) {
     ctx.fillStyle = 'rgba(95, 214, 196, ' + state.flash * 0.25 + ')';
     ctx.fillRect(0, 0, W, H);
@@ -448,8 +566,9 @@ let last = performance.now();
 function frame(now) {
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
-  update(dt);
+  if (!paused) update(dt);
   draw();
+  if (paused) drawPausedFrame();
   requestAnimationFrame(frame);
 }
 
@@ -505,7 +624,6 @@ window.addEventListener('keydown', (e) => {
 
 el.oBtn.addEventListener('click', resetGame);
 window.addEventListener('resize', resize);
-
 resize();
 syncSliders();
 requestAnimationFrame(frame);
