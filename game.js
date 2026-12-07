@@ -1,0 +1,511 @@
+/* Nautilus Rheostat — G0635
+ * Ballast / coil resistance balancing under hull pressure.
+ */
+'use strict';
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+
+const el = {
+  unit: document.getElementById('unit'),
+  depth: document.getElementById('depth'),
+  ballast: document.getElementById('ballast'),
+  coil: document.getElementById('coil'),
+  ballastVal: document.getElementById('ballast-val'),
+  coilVal: document.getElementById('coil-val'),
+  ballastBand: document.getElementById('ballast-band'),
+  coilBand: document.getElementById('coil-band'),
+  pressureFill: document.getElementById('pressure-fill'),
+  pressureVal: document.getElementById('pressure-val'),
+  sealFill: document.getElementById('seal-fill'),
+  sealVal: document.getElementById('seal-val'),
+  overlay: document.getElementById('overlay'),
+  oTitle: document.getElementById('overlay-title'),
+  oBody: document.getElementById('overlay-body'),
+  oBtn: document.getElementById('overlay-btn'),
+};
+
+const UNITS = [
+  { width: 18, holdNeed: 2.2 },
+  { width: 15, holdNeed: 2.6 },
+  { width: 12, holdNeed: 3.0 },
+];
+
+let W = 960;
+let H = 430;
+
+const state = {
+  mode: 'ready', // ready | playing | paused | won | lost
+  unit: 0,
+  sealed: [false, false, false],
+  pressure: 0,
+  seal: 0,
+  ballast: 50,
+  coil: 50,
+  target: { ballast: [38, 58], coil: [38, 58] },
+  drift: { ballast: 0, coil: 0 },
+  driftClock: 1.2,
+  inputCooldown: 0,
+  time: 0,
+  bubbles: [],
+  pulses: [],
+  flash: 0,
+  shake: 0,
+};
+
+/* ---------------------------------------------------------------- setup */
+
+function resize() {
+  const rect = canvas.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = rect.width;
+  H = rect.height;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  state.bubbles = Array.from({ length: 34 }, () => newBubble(true));
+}
+
+function newBubble(anywhere) {
+  return {
+    x: Math.random() * W,
+    y: anywhere ? Math.random() * H : H + 10,
+    r: 1 + Math.random() * 3.2,
+    vy: 18 + Math.random() * 42,
+    sway: Math.random() * Math.PI * 2,
+  };
+}
+
+function makeTarget(width) {
+  const half = width / 2;
+  const c = (v) => Math.round(Math.min(100 - half - 1, Math.max(half + 1, v)));
+  const pick = () => {
+    let center = 20 + Math.random() * 60;
+    return { lo: c(center - half), hi: c(center + half) };
+  };
+  let b = pick();
+  let k = pick();
+  // make sure the player starts outside at least one window
+  state.ballast = 50;
+  state.coil = 50;
+  let guard = 0;
+  while (inBand(state.ballast, b) && inBand(state.coil, k) && guard++ < 20) {
+    b = pick();
+    k = pick();
+  }
+  state.target = { ballast: [b.lo, b.hi], coil: [k.lo, k.hi] };
+  state.seal = 0;
+  // decorative initial offset so the first move always matters
+  state.ballast = Math.round(Math.random() < 0.5 ? 22 : 78);
+  state.coil = Math.round(Math.random() < 0.5 ? 26 : 74);
+  syncSliders();
+}
+
+function inBand(v, band) {
+  return v >= band[0] && v <= band[1];
+}
+
+function bandScore() {
+  const b = inBand(state.ballast, state.target.ballast) ? 1 : 0;
+  const c = inBand(state.coil, state.target.coil) ? 1 : 0;
+  return b + c;
+}
+
+/* ---------------------------------------------------------------- state */
+
+function syncSliders() {
+  el.ballast.value = String(Math.round(state.ballast));
+  el.coil.value = String(Math.round(state.coil));
+  el.ballastVal.textContent = Math.round(state.ballast) + '%';
+  el.coilVal.textContent = Math.round(state.coil) + '%';
+
+  el.ballastBand.textContent = state.target.ballast[0] + '–' + state.target.ballast[1];
+  el.coilBand.textContent = state.target.coil[0] + '–' + state.target.coil[1];
+
+  paintSlider(el.ballast, state.target.ballast);
+  paintSlider(el.coil, state.target.coil);
+
+  el.unit.textContent = Math.min(state.unit + 1, UNITS.length) + ' / ' + UNITS.length;
+  el.depth.textContent = (40 + state.sealed.filter(Boolean).length * 180) + ' m';
+}
+
+function paintSlider(input, band) {
+  const hi = 'rgba(216, 176, 98, 0.55)';
+  const lo = 'rgba(95, 214, 196, 0.10)';
+  input.style.background =
+    'linear-gradient(90deg,' + lo + ' 0%,' + lo + ' ' + band[0] + '%,' +
+    hi + ' ' + band[0] + '%,' + hi + ' ' + band[1] + '%,' +
+    lo + ' ' + band[1] + '%,' + lo + ' 100%)';
+}
+
+function showOverlay(title, body, button) {
+  el.oTitle.textContent = title;
+  el.oBody.innerHTML = body;
+  el.oBtn.textContent = button;
+  el.overlay.classList.remove('hidden');
+}
+
+function hideOverlay() {
+  el.overlay.classList.add('hidden');
+}
+
+function resetGame() {
+  state.mode = 'playing';
+  state.unit = 0;
+  state.sealed = [false, false, false];
+  state.pressure = 0;
+  state.seal = 0;
+  state.drift = { ballast: 0, coil: 0 };
+  state.driftClock = 1.2;
+  state.inputCooldown = 0;
+  state.flash = 0;
+  state.shake = 0;
+  makeTarget(UNITS[0].width);
+  syncSliders();
+  hideOverlay();
+}
+
+function sealUnit() {
+  state.sealed[state.unit] = true;
+  state.pressure = Math.max(0, state.pressure - 30);
+  state.seal = 0;
+  state.flash = 0.6;
+  state.pulses.push({ y: 0, life: 1 });
+  state.unit += 1;
+
+  if (state.unit >= UNITS.length) {
+    state.mode = 'won';
+    syncSliders();
+    showOverlay(
+      'Rig network sealed',
+      'All three trench units are pressurised and locked to the nautilus line.<br />Hull pressure left: <b>' +
+        Math.round(state.pressure) + '%</b>.',
+      'Dive again'
+    );
+    return;
+  }
+
+  makeTarget(UNITS[state.unit].width);
+  syncSliders();
+}
+
+/* --------------------------------------------------------------- update */
+
+function update(dt) {
+  state.time += dt;
+  state.bubbles.forEach((b) => {
+    b.y -= b.vy * dt;
+    b.sway += dt * 2;
+    b.x += Math.sin(b.sway) * 12 * dt;
+    if (b.y < -10) Object.assign(b, newBubble(false));
+  });
+  state.pulses.forEach((p) => { p.life -= dt * 1.6; p.y += dt * 120; });
+  state.pulses = state.pulses.filter((p) => p.life > 0);
+  state.flash = Math.max(0, state.flash - dt * 1.5);
+  state.shake = Math.max(0, state.shake - dt * 30);
+
+  if (state.mode !== 'playing') return;
+
+  state.inputCooldown = Math.max(0, state.inputCooldown - dt);
+
+  // Currents drift the dials
+  state.driftClock -= dt;
+  if (state.driftClock <= 0) {
+    state.driftClock = 1.1 + Math.random() * 1.3;
+    const scale = 1 + state.unit * 0.5;
+    state.drift.ballast = (Math.random() - 0.5) * 9 * scale;
+    state.drift.coil = (Math.random() - 0.5) * 9 * scale;
+  }
+
+  if (state.inputCooldown <= 0) {
+    state.ballast = clamp(state.ballast + state.drift.ballast * dt, 0, 100);
+    state.coil = clamp(state.coil + state.drift.coil * dt, 0, 100);
+    syncSliders();
+  }
+
+  const out = 2 - bandScore();
+  const unit = UNITS[state.unit];
+  const holdNeed = unit.holdNeed;
+
+  // Pressure climbs faster the further the rig is from its seal window
+  state.pressure += dt * (1.5 + out * 2.1 + state.unit * 0.35);
+
+  if (out === 0) {
+    state.seal += dt;
+    if (state.seal >= holdNeed) sealUnit();
+  } else {
+    state.seal = Math.max(0, state.seal - dt * 1.4);
+  }
+
+  state.sealFill = Math.min(1, state.seal / holdNeed);
+
+  if (state.pressure >= 100) {
+    state.pressure = 100;
+    state.mode = 'lost';
+    state.flash = 1;
+    state.shake = 20;
+    showOverlay(
+      'Hull breach',
+      'The pressure shell failed at unit <b>' + (state.unit + 1) + '</b>.<br />Sealed <b>' +
+        state.sealed.filter(Boolean).length + ' of 3</b> units.',
+      'Retry dive'
+    );
+  }
+
+  el.pressureFill.style.width = state.pressure + '%';
+  el.pressureVal.textContent = Math.round(state.pressure) + '%';
+  el.pressureVal.style.color = state.pressure > 78 ? '#ff7a6b' : '#eaf4f5';
+  el.sealFill.style.width = (state.sealFill * 100) + '%';
+  el.sealVal.textContent = Math.round(state.sealFill * 100) + '%';
+}
+
+function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
+
+/* ----------------------------------------------------------------- draw */
+
+function draw() {
+  ctx.save();
+  if (state.shake > 0.3) {
+    ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+  }
+
+  // Water column
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b2b3a');
+  g.addColorStop(0.5, '#08202c');
+  g.addColorStop(1, '#04121a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // Light shafts
+  for (let i = 0; i < 5; i++) {
+    const x = (W / 5) * i + 40;
+    const lg = ctx.createLinearGradient(x, 0, x + 70, H);
+    lg.addColorStop(0, 'rgba(120, 220, 210, 0.09)');
+    lg.addColorStop(1, 'rgba(120, 220, 210, 0)');
+    ctx.fillStyle = lg;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x + 70, 0);
+    ctx.lineTo(x + 150, H);
+    ctx.lineTo(x + 40, H);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Trench walls
+  ctx.fillStyle = 'rgba(9, 24, 32, 0.95)';
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  for (let y = 0; y <= H; y += 26) {
+    ctx.lineTo(60 + Math.sin(y * 0.018) * 26 + Math.cos(y * 0.007) * 12, y);
+  }
+  ctx.lineTo(0, H);
+  ctx.closePath();
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(W, 0);
+  for (let y = 0; y <= H; y += 26) {
+    ctx.lineTo(W - (60 + Math.cos(y * 0.016) * 24 + Math.sin(y * 0.009) * 14), y);
+  }
+  ctx.lineTo(W, H);
+  ctx.closePath();
+  ctx.fill();
+
+  // Bubbles
+  ctx.strokeStyle = 'rgba(140, 235, 225, 0.35)';
+  ctx.lineWidth = 1;
+  for (const b of state.bubbles) {
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Rig rail
+  const railX = W * 0.48;
+  const topY = 44;
+  const bottomY = H - 54;
+  ctx.strokeStyle = 'rgba(95, 214, 196, 0.22)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(railX, topY);
+  ctx.lineTo(railX, bottomY);
+  ctx.stroke();
+
+  // Three units along the rail
+  for (let i = 0; i < 3; i++) {
+    const y = topY + 18 + i * ((bottomY - topY - 40) / 2);
+    const active = i === state.unit && state.mode === 'playing';
+    const sealed = state.sealed[i];
+    const pulse = 0.5 + 0.5 * Math.sin(state.time * 3 + i);
+
+    ctx.save();
+    ctx.translate(railX, y);
+
+    if (active) {
+      ctx.shadowColor = 'rgba(95, 214, 196, 0.6)';
+      ctx.shadowBlur = 22;
+    }
+    ctx.fillStyle = sealed
+      ? 'rgba(95, 214, 196, 0.30)'
+      : active
+        ? 'rgba(216, 176, 98, ' + (0.16 + pulse * 0.14) + ')'
+        : 'rgba(120, 150, 160, 0.10)';
+    ctx.strokeStyle = sealed ? '#5fd6c4' : active ? '#d8b062' : 'rgba(160, 190, 200, 0.35)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(-92, -15, 184, 30, 8);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = sealed ? '#a9f0e4' : 'rgba(220, 236, 240, 0.75)';
+    ctx.font = '600 12px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('UNIT ' + (i + 1) + (sealed ? ' · SEALED' : ''), railX, y + 4);
+  }
+
+  // Submersible
+  const sealedCount = state.sealed.filter(Boolean).length;
+  const subY = topY + 18 + Math.min(2, sealedCount) * ((bottomY - topY - 40) / 2);
+  ctx.save();
+  ctx.translate(railX, subY);
+  ctx.fillStyle = 'rgba(216, 176, 98, 0.16)';
+  ctx.strokeStyle = '#d8b062';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 44, 22, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(-16, 0, 8, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(14, 0, 12, 0, Math.PI * 2);
+  ctx.stroke();
+  // propeller
+  const spin = state.time * 12;
+  ctx.beginPath();
+  ctx.moveTo(-44, -8);
+  ctx.lineTo(-54, -8 + Math.sin(spin) * 6);
+  ctx.moveTo(-44, 8);
+  ctx.lineTo(-54, 8 + Math.sin(spin) * 6);
+  ctx.stroke();
+  ctx.restore();
+
+  // Pressure gauge, bottom-left
+  const gx = 84;
+  const gy = H - 46;
+  const gr = 40;
+  ctx.strokeStyle = 'rgba(160, 200, 205, 0.25)';
+  ctx.lineWidth = 7;
+  ctx.beginPath();
+  ctx.arc(gx, gy, gr, Math.PI, Math.PI * 2);
+  ctx.stroke();
+
+  const pg = ctx.createLinearGradient(gx - gr, 0, gx + gr, 0);
+  pg.addColorStop(0, '#5fd6c4');
+  pg.addColorStop(0.62, '#d8b062');
+  pg.addColorStop(1, '#ff6b5b');
+  ctx.strokeStyle = pg;
+  ctx.beginPath();
+  ctx.arc(gx, gy, gr, Math.PI, Math.PI + Math.PI * (state.pressure / 100));
+  ctx.stroke();
+
+  const needle = Math.PI + Math.PI * (state.pressure / 100);
+  ctx.strokeStyle = '#eaf4f5';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(gx, gy);
+  ctx.lineTo(gx + Math.cos(needle) * (gr - 6), gy + Math.sin(needle) * (gr - 6));
+  ctx.stroke();
+
+  ctx.fillStyle = 'rgba(234, 244, 245, 0.75)';
+  ctx.font = '600 11px "Segoe UI", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('PSI ' + Math.round(state.pressure), gx, gy + 16);
+
+  // Seal pulse rings
+  for (const p of state.pulses) {
+    ctx.strokeStyle = 'rgba(95, 214, 196, ' + Math.max(0, p.life * 0.5) + ')';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(railX, H * 0.5 + p.y, 40 + (1 - p.life) * 120, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+
+  if (state.flash > 0) {
+    ctx.fillStyle = 'rgba(95, 214, 196, ' + state.flash * 0.25 + ')';
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+/* ----------------------------------------------------------------- loop */
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+/* ---------------------------------------------------------------- input */
+
+function bindSlider(input, key) {
+  input.addEventListener('input', () => {
+    state[key] = Number(input.value);
+    state.inputCooldown = 1.0;
+    syncSliders();
+  });
+}
+
+bindSlider(el.ballast, 'ballast');
+bindSlider(el.coil, 'coil');
+
+window.addEventListener('keydown', (e) => {
+  if (state.mode !== 'playing') {
+    if (e.code === 'Space' || e.code === 'Enter') {
+      e.preventDefault();
+      el.oBtn.click();
+    }
+    return;
+  }
+  const step = e.shiftKey ? 5 : 1;
+  let handled = true;
+  switch (e.code) {
+    case 'ArrowLeft':
+    case 'KeyA':
+      state.ballast = clamp(state.ballast - step, 0, 100);
+      break;
+    case 'ArrowRight':
+    case 'KeyD':
+      state.ballast = clamp(state.ballast + step, 0, 100);
+      break;
+    case 'ArrowUp':
+    case 'KeyW':
+      state.coil = clamp(state.coil + step, 0, 100);
+      break;
+    case 'ArrowDown':
+    case 'KeyS':
+      state.coil = clamp(state.coil - step, 0, 100);
+      break;
+    default:
+      handled = false;
+  }
+  if (handled) {
+    e.preventDefault();
+    state.inputCooldown = 1.0;
+    syncSliders();
+  }
+});
+
+el.oBtn.addEventListener('click', resetGame);
+window.addEventListener('resize', resize);
+
+resize();
+syncSliders();
+requestAnimationFrame(frame);
