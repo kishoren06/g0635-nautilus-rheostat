@@ -60,6 +60,9 @@ const state = {
   pulses: [],
   flash: 0,
   shake: 0,
+  parts: [],
+  floats: [],
+  freeze: 0,
 };
 
 /* ------------------------------------------------ persisted progression */
@@ -235,6 +238,9 @@ function resetGame() {
   state.inputCooldown = 0;
   state.flash = 0;
   state.shake = 0;
+  state.parts = [];
+  state.floats = [];
+  state.freeze = 0;
   makeTarget(UNITS[0].width);
   syncSliders();
   hideOverlay();
@@ -255,6 +261,11 @@ function sealUnit() {
   state.flash = 0.6;
   state.pulses.push({ y: 0, life: 1 });
   sfx.seal();
+  state.shake = 10;
+  burst(W * 0.48, H * 0.5, '#5fd6c4', 16, 220);
+  state.floats.push({ x: W * 0.48, y: H * 0.5 - 20, text: '+' + gain, life: 0.9, max: 0.9, color: '#5fd6c4', vy: -70 });
+  if (state.streak >= 2) state.floats.push({ x: W * 0.48, y: H * 0.5 - 40, text: '+streak x' + state.streak, life: 0.9, max: 0.9, color: '#d8b062', vy: -70 });
+  state.freeze = 0.06;
   state.unit += 1;
 
   if (state.unit >= UNITS.length) {
@@ -264,6 +275,10 @@ function sealUnit() {
     state.mode = 'won';
     syncSliders();
     sfx.win();
+    state.shake = 14;
+    burst(W * 0.48, H * 0.5, '#5fd6c4', 24, 260);
+    state.floats.push({ x: W * 0.48, y: H * 0.5 - 20, text: '+bonus ' + pressureBonus, life: 1.0, max: 1.0, color: '#5fd6c4', vy: -70 });
+    state.freeze = 0.1;
     showOverlay(
       'Rig network sealed',
       ratingHtml(state.score) +
@@ -283,6 +298,7 @@ function sealUnit() {
 /* --------------------------------------------------------------- update */
 
 function update(dt) {
+  if (state.freeze > 0) { state.freeze = Math.max(0, state.freeze - dt); return; }
   state.time += dt;
   state.bubbles.forEach((b) => {
     b.y -= b.vy * dt;
@@ -294,6 +310,10 @@ function update(dt) {
   state.pulses = state.pulses.filter((p) => p.life > 0);
   state.flash = Math.max(0, state.flash - dt * 1.5);
   state.shake = Math.max(0, state.shake - dt * 30);
+  for (const p of state.parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 380 * dt; p.life -= dt; }
+  state.parts = state.parts.filter((p) => p.life > 0);
+  for (const f of state.floats) { f.y += f.vy * dt; f.vy += 40 * dt; f.life -= dt; }
+  state.floats = state.floats.filter((f) => f.life > 0);
 
   if (state.mode !== 'playing') return;
 
@@ -321,6 +341,8 @@ function update(dt) {
     state.flash = 0.35;
     state.surgeFlash = 1.6;
     sfx.surge();
+    burst(W * 0.5, H * 0.5, '#ff8a5a', 12, 200);
+    state.shake = Math.max(state.shake, 10);
   }
 
   if (state.inputCooldown <= 0) {
@@ -352,6 +374,9 @@ function update(dt) {
     state.shake = 20;
     const record = commitScore(state.score);
     sfx.lose();
+    state.shake = 20;
+    burst(W * 0.5, H * 0.5, '#ff6b5b', 26, 280);
+    state.freeze = 0.15;
     showOverlay(
       'Hull breach',
       'The pressure shell failed at unit <b>' + (state.unit + 1) + '</b>.<br />Sealed <b>' +
@@ -370,6 +395,14 @@ function update(dt) {
 }
 
 function clamp(v, a, b) { return Math.min(b, Math.max(a, v)); }
+
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = speed * (0.4 + Math.random() * 0.6);
+    state.parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60, size: 1.5 + Math.random() * 2.5, color, life: 0.5 + Math.random() * 0.3, max: 0.8 });
+  }
+}
 
 /* ----------------------------------------------------------------- draw */
 
@@ -545,6 +578,25 @@ function draw() {
     ctx.stroke();
   }
 
+  for (const p of state.parts) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  for (const f of state.floats) {
+    const a = Math.max(0, f.life / f.max);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = f.color;
+    ctx.font = '700 18px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+
   ctx.restore();
 
   if (state.surgeFlash > 0) {
@@ -687,3 +739,33 @@ window.addEventListener('keydown', (e) => {
 });
 
 paintControls();
+
+/* ---------------------------------------------------- Tier 1: pause on blur */
+document.addEventListener('visibilitychange', () => { if (document.hidden && typeof paused !== 'undefined' && !paused && typeof togglePause === 'function') togglePause(); });
+window.addEventListener('blur', () => { if (typeof paused !== 'undefined' && !paused && typeof togglePause === 'function') togglePause(); });
+
+/* ---------------------------------------------------- Tier 1: touch controls wiring */
+(function wireTouchControls() {
+  const buttons = document.querySelectorAll('.touch-controls button[data-code]');
+  if (!buttons.length) return;
+  buttons.forEach((btn) => {
+    const code = btn.getAttribute('data-code');
+    const key = code === 'Space' ? ' ' : code.replace('Digit', '');
+    const fire = (type) => {
+      const ev = new KeyboardEvent(type, { code, key, bubbles: true });
+      window.dispatchEvent(ev);
+      if (type === 'keydown' && ['Space'].includes(code)) {
+        // also click primary overlay button if present
+        const ob = document.getElementById('overlay-btn');
+        if (ob && !ob.disabled) ob.click();
+      }
+    };
+    btn.addEventListener('touchstart', (e) => { e.preventDefault(); fire('keydown'); btn.classList.add('is-on'); }, { passive: false });
+    btn.addEventListener('touchend', (e) => { e.preventDefault(); fire('keyup'); btn.classList.remove('is-on'); }, { passive: false });
+    btn.addEventListener('touchcancel', () => { fire('keyup'); btn.classList.remove('is-on'); });
+    // mouse fallback for testing
+    btn.addEventListener('mousedown', (e) => { e.preventDefault(); fire('keydown'); });
+    btn.addEventListener('mouseup', () => fire('keyup'));
+    btn.addEventListener('mouseleave', () => fire('keyup'));
+  });
+})();
