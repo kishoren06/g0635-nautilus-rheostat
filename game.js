@@ -247,6 +247,7 @@ function resetGame() {
 }
 
 function sealUnit() {
+  const sealIndex = state.unit;
   const unit = UNITS[state.unit];
   const speed = Math.max(0, 1 - state.unitTime / (unit.holdNeed * 3.4));
   const gain = Math.round(160 + speed * 150 + (100 - state.pressure) * 2.4);
@@ -267,8 +268,16 @@ function sealUnit() {
   if (state.streak >= 2) state.floats.push({ x: W * 0.48, y: H * 0.5 - 40, text: '+streak x' + state.streak, life: 0.9, max: 0.9, color: '#d8b062', vy: -70 });
   state.freeze = 0.06;
   state.unit += 1;
+  if (window.__metaComplete) window.__metaComplete(sealIndex, state.pressure < 40 ? 3 : state.pressure < 70 ? 2 : 1);
 
   if (state.unit >= UNITS.length) {
+    if (window.__metaEndless) {
+      const prev = UNITS[UNITS.length - 1];
+      UNITS.push({ width: Math.max(9, prev.width - 1), holdNeed: Math.min(4.4, prev.holdNeed + 0.2) });
+      makeTarget(UNITS[state.unit].width);
+      syncSliders();
+      return;
+    }
     const pressureBonus = Math.round((100 - state.pressure) * 3);
     state.score += pressureBonus;
     const record = commitScore(state.score);
@@ -811,3 +820,15 @@ window.addEventListener('blur', () => { if (typeof paused !== 'undefined' && !pa
     setTimeout(() => { resetBtn.textContent = 'Reset best score'; }, 1200);
   });
 })();
+
+/* ------------------------------------------------------- Tier 3: levels & endless */
+window.__LEVELS = ['Unit 1', 'Unit 2', 'Unit 3', 'Unit 4', 'Unit 5'];
+window.__startLevel = function (i) {
+  window.__metaEndless = false;
+  resetGame();
+  state.unit = i;
+  state.sealed = UNITS.map(function (_, k) { return k < i; });
+  makeTarget(UNITS[i].width);
+  syncSliders();
+};
+window.__startEndless = function () { window.__metaEndless = true; resetGame(); };
